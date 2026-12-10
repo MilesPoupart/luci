@@ -41,6 +41,11 @@ const callSystemBoard = rpc.declare({
 	method: 'board',
 	expect: {}
 });
+const callMtkWifiBands = rpc.declare({
+	object: 'mtwifi',
+	method: 'band',
+	expect: { bands: [] }
+});
 
 let cachedIwinfoInfoMap = null;
 let cachedIwinfoInfoPromise = null;
@@ -49,6 +54,7 @@ let cachedIwinfoResolverPromise = null;
 let cachedAssocLists = Object.create(null);
 let pendingAssocLists = Object.create(null);
 let qcaRuntimeProbeHoldoffUntil = 0;
+let mtkMloBands = new Map();
 
 const qcaRuntimeProbeHoldoffKey = 'luci-qca-wireless-runtime-holdoff';
 const qcaRuntimeProbeHoldoff = 30000;
@@ -735,8 +741,8 @@ function getDisplayTxPower(radioNet) {
 		if (isPlausibleTxPowerValue(info != null ? info.txpower : null, hwtype))
 			return info.txpower;
 
-	// mt_dbdc configures power as a percentage, not dBm.
-	if (hwtype != 'mt_dbdc' && isPlausibleTxPowerValue(cfgvalue, hwtype))
+	// mt_dbdc and rtwifi configure power as a percentage rather than dBm.
+	if (hwtype != 'mt_dbdc' && hwtype != 'rtwifi' && isPlausibleTxPowerValue(cfgvalue, hwtype))
 		return cfgvalue;
 
 	return null;
@@ -1462,7 +1468,7 @@ function isDisplayAssociated(radioNet, hwtype, mode, bssid, channel, disabled) {
 function getDisplaySignalPercent(radioNet, hwtype, is_assoc, disabled) {
 	if (disabled)
 		return -1;
-	if (isMtkWifiHwtype(hwtype))
+	if (isMtkWifiHwtype(hwtype) || (hwtype == 'rtwifi' && radioNet.getMode() == 'ap'))
 		return (radioNet.isUp() || is_assoc) ? 100 : -1;
 	if (isQcaWifiHwtype(hwtype) && radioNet.getMode() == 'ap')
 		return is_assoc ? 100 : 0;
@@ -1473,7 +1479,7 @@ function getDisplaySignalPercent(radioNet, hwtype, is_assoc, disabled) {
 }
 
 function getDisplaySignalValue(radioNet, hwtype, is_assoc) {
-	if (hwtype == 'mt_dbdc' && radioNet.getMode() == 'ap')
+	if ((hwtype == 'mt_dbdc' || hwtype == 'rtwifi') && radioNet.getMode() == 'ap')
 		return is_assoc ? getDisplayTxPower(radioNet) : null;
 	if (isQcaWifiHwtype(hwtype) && radioNet.getMode() == 'ap' && is_assoc)
 		return getDisplayTxPower(radioNet);
@@ -1482,7 +1488,7 @@ function getDisplaySignalValue(radioNet, hwtype, is_assoc) {
 }
 
 function getDisplayNoiseValue(radioNet, hwtype, is_assoc) {
-	if ((isMtkWifiHwtype(hwtype) || (isQcaWifiHwtype(hwtype) && radioNet.getMode() == 'ap')) && is_assoc)
+	if ((isMtkWifiHwtype(hwtype) || ((hwtype == 'rtwifi' || isQcaWifiHwtype(hwtype)) && radioNet.getMode() == 'ap')) && is_assoc)
 		return null;
 
 	return radioNet.getNoise();
@@ -1588,7 +1594,7 @@ function render_network_badge(radioNet) {
 		getDisplaySignalPercent(radioNet, hwtype, is_assoc, disabled),
 		getDisplaySignalValue(radioNet, hwtype, is_assoc),
 		getDisplayNoiseValue(radioNet, hwtype, is_assoc), false, radioNet.getMode(),
-		hwtype == 'mt_dbdc' && radioNet.getMode() == 'ap');
+		(hwtype == 'mt_dbdc' || hwtype == 'rtwifi') && radioNet.getMode() == 'ap');
 }
 
 function render_radio_status(radioDev, wifiNets) {
@@ -1731,11 +1737,22 @@ function get_mld_members(section_id) {
 	return String(uci.get('wireless', section_id, 'iface') || '').trim().split(/\s+/).filter(Boolean);
 }
 
+function supportsMtkMlo(device, hwtype) {
+	if (!isMtkWifiHwtype(hwtype))
+		return false;
+
+	if (mtkMloBands.has(device))
+		return mtkMloBands.get(device);
+
+	// The legacy MTWIFI7 backend uses its own netifd driver and has no band RPC.
+	return hwtype == 'mtkwifi';
+}
+
 function get_mtk_mld_member(member) {
 	const iface = uci.sections('wireless', 'wifi-iface').filter(function(s) {
 		return s['.name'] == member || s.ifname == member;
 	})[0];
-	return iface && isMtkWifiHwtype(uci.get('wireless', iface.device, 'type')) && iface.mode == 'ap'
+	return iface && iface.mode == 'ap' && supportsMtkMlo(iface.device, uci.get('wireless', iface.device, 'type'))
 		? iface : null;
 }
 
@@ -1902,7 +1919,7 @@ function render_modal_status(node, radioNet) {
 	dom.content(node.firstElementChild, render_signal_badge(
 		getDisplaySignalPercent(radioNet, hwtype, is_assoc, disabled),
 		getDisplaySignalValue(radioNet, hwtype, is_assoc), noise, true, radioNet.getMode(),
-		hwtype == 'mt_dbdc' && radioNet.getMode() == 'ap'));
+		(hwtype == 'mt_dbdc' || hwtype == 'rtwifi') && radioNet.getMode() == 'ap'));
 
 	L.itemlist(node.lastElementChild, [
 		_('Mode'),       mode,
@@ -3037,14 +3054,23 @@ return view.extend({
 			callSystemBoard()
 		]).then((data) => {
 			this.boardinfo = data[4] || {};
+			if (this.checkAnonymousSections())
+				return data;
+
+			const radios = uci.sections('wireless', 'wifi-device');
+			const tasks = [];
+			if (radios.some(radio => isMtkWifiHwtype(radio.type))) {
+				tasks.push(L.resolveDefault(callMtkWifiBands(), []).then((bands) => {
+					mtkMloBands = new Map(bands.map(band => [ band.device, band.mld === true ]));
+				}));
+			}
 			/* Config-only radios need their runtime iwinfo before the first render,
 			 * including QCA VAP names and MTK PHY capability rates. */
-			if (!this.checkAnonymousSections() &&
-			    uci.sections('wireless', 'wifi-device').some(radio =>
+			if (radios.some(radio =>
 				radio.type == 'mt_dbdc' ||
 				(isQcaWifiHwtype(radio.type) && !areQcaRuntimeProbesSuspended())))
-				return loadIwinfoInfoMap(false).then(() => data);
-			return data;
+				tasks.push(loadIwinfoInfoMap(false));
+			return Promise.all(tasks).then(() => data);
 		});
 	},
 
@@ -3451,7 +3477,7 @@ return view.extend({
 				o.depends('mode', 'sta-wds');
 				o.depends('mode', 'wds');
 
-				if (!(isMtkWifiHwtype(hwtype) && ifmode == 'ap')) {
+				if (!((isMtkWifiHwtype(hwtype) || hwtype == 'rtwifi') && ifmode == 'ap')) {
 					o = ss.taboption('general', form.Value, 'bssid', _('<abbr title="Basic Service Set Identifier">BSSID</abbr>'));
 					o.datatype = 'macaddr';
 				}
@@ -5373,7 +5399,7 @@ return view.extend({
 				return dev['.name'] == iface.device;
 			})[0];
 			const hwtype = device ? device.type : null;
-			if (!isMtkWifiHwtype(hwtype))
+			if (!supportsMtkMlo(iface.device, hwtype))
 				return;
 			const band = getConfiguredBand(hwtype, device.hwmode, device.channel, device.band, device.htmode);
 			const ifname = iface.ifname || iface['.name'];
